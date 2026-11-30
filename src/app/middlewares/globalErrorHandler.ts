@@ -19,7 +19,12 @@ const globalErrorHandler: ErrorRequestHandler = (err, _req, res, next) => {
     },
   ];
 
-  if ((err as any).code) {
+  if (err.name === 'MulterError') {
+    statusCode = httpStatus.BAD_REQUEST;
+    message =
+      (err as any).code === 'LIMIT_FILE_SIZE' ? 'Each image must be 10 MB or smaller' : err.message;
+    errorSources = [{ message, path: (err as any).field ?? '' }];
+  } else if ((err as any).code) {
     switch ((err as any).code) {
       case 'P2002': // Unique constraint failed
         statusCode = httpStatus.CONFLICT;
@@ -85,6 +90,12 @@ const globalErrorHandler: ErrorRequestHandler = (err, _req, res, next) => {
   }
 
   console.error('Detailed Error:', err);
+
+  // Unexpected failures must not describe internals to the public.
+  if (process.env.NODE_ENV === 'production' && statusCode >= 500 && !(err instanceof AppError)) {
+    message = 'Something went wrong!';
+    errorSources = [{ message, path: '' }];
+  }
 
   res.status(statusCode).json({
     success: false,

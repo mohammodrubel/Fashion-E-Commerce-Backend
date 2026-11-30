@@ -51,10 +51,12 @@ const ChangePasswordSchema = z.object({
       required_error: 'Old password is required',
       invalid_type_error: 'Old password must be a string',
     }),
-    new_password: z.string({
-      required_error: 'New password is required',
-      invalid_type_error: 'New password must be a string',
-    }),
+    new_password: z
+      .string({
+        required_error: 'New password is required',
+        invalid_type_error: 'New password must be a string',
+      })
+      .min(6, 'Password must be at least 6 characters'),
   }),
 });
 

@@ -12,8 +12,6 @@ const auth = (...roles: Role[]) => {
     async (req: Request, _res: Response, next: NextFunction) => {
       const bearerToken = req.headers.authorization;
 
-      console.log(bearerToken);
-
       if (!bearerToken || !bearerToken.startsWith('Bearer ')) {
         throw new AppError(
           httpStatus.UNAUTHORIZED,
@@ -30,10 +28,15 @@ const auth = (...roles: Role[]) => {
         );
       }
 
-      const decoded = jwt.verify(
-        token,
-        config.jwt_access_token_secret as string,
-      ) as JwtPayload;
+      let decoded: JwtPayload;
+      try {
+        decoded = jwt.verify(token, config.jwt_access_token_secret as string) as JwtPayload;
+      } catch {
+        throw new AppError(
+          httpStatus.UNAUTHORIZED,
+          'Your session has expired. Please sign in again.',
+        );
+      }
 
       const { id } = decoded;
 
@@ -55,6 +58,10 @@ const auth = (...roles: Role[]) => {
           httpStatus.UNAUTHORIZED,
           "You're not authorized to access this route",
         );
+      }
+
+      if (!user.isActive) {
+        throw new AppError(httpStatus.FORBIDDEN, 'This account has been deactivated');
       }
 
       if (roles.length && !roles.includes(user.role)) {

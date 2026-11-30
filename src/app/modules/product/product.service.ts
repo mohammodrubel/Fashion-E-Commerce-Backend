@@ -1,10 +1,12 @@
 import { randomBytes } from 'crypto';
 import httpStatus from 'http-status';
-import { Prisma, ProductStatus } from '@prisma/client';
+import { DiscountType, Prisma, ProductStatus } from '@prisma/client';
 import prisma from '../../utils/prisma';
 import AppError from '../../errors/AppError';
 import calculatePagination, { PaginationOptions } from '../../utils/pagination';
 import { sendImageToCloudinary } from '../../utils/sendImageToCloudinary';
+import { describePrice, summarizeProduct } from '../../utils/pricing';
+import { toMinor } from '../../utils/money';
 import {
   CreateProductPayload,
   ProductFilters,
@@ -37,6 +39,46 @@ const toNumber = (val: number | string | undefined): number | undefined => {
   return Number.isNaN(parsed) ? undefined : parsed;
 };
 
+const toDate = (val?: string): Date | null | undefined => {
+  if (val === undefined) return undefined;
+  return val === '' ? null : new Date(val);
+};
+
+type DiscountState = {
+  discountEnabled: boolean;
+  discountType: DiscountType | null;
+  discountValue: number | null;
+  discountStartsAt: Date | null;
+  discountEndsAt: Date | null;
+};
+
+// Validates the discount as it will be stored (request merged over the current
+// values), against the cheapest price it could be applied to.
+const assertValidDiscount = (discount: DiscountState, basePrices: number[]) => {
+  const { discountEnabled, discountType, discountValue, discountStartsAt, discountEndsAt } =
+    discount;
+  if (!discountEnabled) return;
+
+  const fail = (message: string): never => {
+    throw new AppError(httpStatus.BAD_REQUEST, message);
+  };
+
+  if (!discountType) fail('Select a discount type');
+  if (!discountValue || discountValue <= 0) fail('Discount value must be greater than 0');
+  if (discountType === DiscountType.PERCENTAGE && discountValue! > 100) {
+    fail('Percentage discount cannot exceed 100');
+  }
+  if (
+    discountType === DiscountType.FIXED &&
+    toMinor(discountValue) > Math.min(...basePrices.map((price) => toMinor(price)))
+  ) {
+    fail('Fixed discount cannot exceed the product price (including the cheapest variant)');
+  }
+  if (discountStartsAt && discountEndsAt && discountEndsAt <= discountStartsAt) {
+    fail('Discount end date must be after the start date');
+  }
+};
+
 const parseTags = (tags?: string): string[] | undefined => {
   if (tags === undefined) return undefined;
   return tags
@@ -44,6 +86,9 @@ const parseTags = (tags?: string): string[] | undefined => {
     .map((tag) => tag.trim())
     .filter(Boolean);
 };
+
+const isValidStock = (stock: unknown) =>
+  stock === undefined || (typeof stock === 'number' && Number.isInteger(stock) && stock >= 0);
 
 const parseVariants = (variants?: string): VariantInput[] | undefined => {
   if (variants === undefined) return undefined;
@@ -70,6 +115,12 @@ const parseVariants = (variants?: string): VariantInput[] | undefined => {
         httpStatus.BAD_REQUEST,
         `Variant at index ${index} must include sizeId, colorId and price`,
       );
+    }
+    if (!Number.isFinite(variant.price) || variant.price <= 0) {
+      throw new AppError(httpStatus.BAD_REQUEST, 'Variant price must be greater than 0');
+    }
+    if (!isValidStock(variant.stock)) {
+      throw new AppError(httpStatus.BAD_REQUEST, 'Variant stock must be a whole number, 0 or more');
     }
   });
 
@@ -187,7 +238,15 @@ const buildWhere = (filters: ProductFilters): Prisma.ProductWhereInput => {
   }
 
   if (toBoolean(filters.onSale)) {
-    andConditions.push({ salePrice: { not: null } });
+    const now = new Date();
+    andConditions.push({
+      discountEnabled: true,
+      discountValue: { gt: 0 },
+      AND: [
+        { OR: [{ discountStartsAt: null }, { discountStartsAt: { lte: now } }] },
+        { OR: [{ discountEndsAt: null }, { discountEndsAt: { gt: now } }] },
+      ],
+    });
   }
 
   if (filters.status) {
@@ -196,15 +255,6 @@ const buildWhere = (filters: ProductFilters): Prisma.ProductWhereInput => {
 
   if (filters.featured !== undefined) {
     andConditions.push({ isFeatured: toBoolean(filters.featured) });
-  }
-
-  if (filters.minPrice || filters.maxPrice) {
-    andConditions.push({
-      regularPrice: {
-        ...(filters.minPrice ? { gte: Number(filters.minPrice) } : {}),
-        ...(filters.maxPrice ? { lte: Number(filters.maxPrice) } : {}),
-      },
-    });
   }
 
   if (filters.tags) {
@@ -222,21 +272,113 @@ const buildWhere = (filters: ProductFilters): Prisma.ProductWhereInput => {
     });
   }
 
-  if (filters.stockStatus === 'OUT_OF_STOCK') {
-    andConditions.push({ stockQuantity: { lte: 0 } });
-  } else if (filters.stockStatus === 'LOW_STOCK') {
-    andConditions.push({ stockQuantity: { gt: 0, lte: LOW_STOCK_THRESHOLD } });
-  } else if (filters.stockStatus === 'IN_STOCK') {
-    andConditions.push({ stockQuantity: { gt: LOW_STOCK_THRESHOLD } });
-  }
-
   return andConditions.length ? { AND: andConditions } : {};
 };
 
 const productIncludes = {
   category: true,
   images: { orderBy: { sortOrder: 'asc' as const } },
-  variants: { include: { size: true, color: true } },
+  // A fixed order: without it rows move after updates, and with them the
+  // colour and price a product page opens on.
+  variants: {
+    include: { size: true, color: true },
+    orderBy: [{ createdAt: 'asc' as const }, { sku: 'asc' as const }],
+  },
+};
+
+// Adds server-calculated prices. salePrice in responses is the price after an
+// active discount (null otherwise), so existing readers stay correct.
+const withPricing = (
+  product: Prisma.ProductGetPayload<{ include: typeof productIncludes }>,
+) => {
+  const now = new Date();
+  const listPrice = describePrice(product.regularPrice, product, now);
+
+  return {
+    ...product,
+    salePrice: listPrice.hasDiscount ? listPrice.finalPrice : null,
+    ...summarizeProduct(product, now),
+    variants: product.variants.map((variant) => ({
+      ...variant,
+      pricing: describePrice(variant.price, product, now),
+    })),
+  };
+};
+
+// Shoppers never see what the store paid for an item.
+const present = (
+  product: Prisma.ProductGetPayload<{ include: typeof productIncludes }>,
+  isAdmin: boolean,
+) => {
+  const priced = withPricing(product);
+  if (isAdmin) return priced;
+  const { costPrice: _cost, ...publicFields } = priced;
+  return publicFields;
+};
+
+const PUBLIC_PAGE_LIMIT = 100;
+
+const priceFields = {
+  id: true,
+  name: true,
+  createdAt: true,
+  isFeatured: true,
+  regularPrice: true,
+  stockQuantity: true,
+  discountEnabled: true,
+  discountType: true,
+  discountValue: true,
+  discountStartsAt: true,
+  discountEndsAt: true,
+  variants: { select: { price: true, stock: true, isActive: true } },
+} satisfies Prisma.ProductSelect;
+
+const matchesStock = (stock: number, status?: string) => {
+  if (status === 'OUT_OF_STOCK') return stock <= 0;
+  if (status === 'LOW_STOCK') return stock > 0 && stock <= LOW_STOCK_THRESHOLD;
+  if (status === 'IN_STOCK') return stock > 0;
+  return true;
+};
+
+/**
+ * Price and stock depend on discount dates and variants, which the database
+ * cannot sort or filter on directly. This reads only the columns needed, applies
+ * the same pricing rules as checkout, and returns the ids of the matches in order.
+ */
+const findByPriceOrStock = async (
+  where: Prisma.ProductWhereInput,
+  filters: ProductFilters,
+  sort: string,
+  order: string,
+) => {
+  const now = new Date();
+  const rows = await prisma.product.findMany({
+    where,
+    select: priceFields,
+    orderBy: sort === 'name' ? { name: order === 'asc' ? 'asc' : 'desc' } : { createdAt: 'desc' },
+  });
+  const min = filters.minPrice ? Number(filters.minPrice) : undefined;
+  const max = filters.maxPrice ? Number(filters.maxPrice) : undefined;
+
+  const matches = rows
+    .map((row) => ({ row, ...summarizeProduct(row, now) }))
+    .filter(
+      ({ pricing, availableStock }) =>
+        (min === undefined || Number.isNaN(min) || pricing.finalPrice >= min) &&
+        (max === undefined || Number.isNaN(max) || pricing.finalPrice <= max) &&
+        matchesStock(availableStock, filters.stockStatus),
+    );
+
+  const direction = order === 'asc' ? 1 : -1;
+  if (sort === 'price') {
+    matches.sort((a, b) => direction * (a.pricing.finalPrice - b.pricing.finalPrice));
+  } else if (sort === 'featured') {
+    matches.sort((a, b) => Number(b.row.isFeatured) - Number(a.row.isFeatured));
+  } else if (sort === 'createdAt') {
+    matches.sort((a, b) => direction * (a.row.createdAt.getTime() - b.row.createdAt.getTime()));
+  }
+
+  return matches.map(({ row }) => row.id);
 };
 
 const CreateProduct = async (
@@ -262,19 +404,37 @@ const CreateProduct = async (
   const tags = parseTags(payload.tags) ?? [];
   const variants = parseVariants(payload.variants) ?? [];
   await assertSizesAndColorsExist(variants);
+
+  const discount: DiscountState = {
+    discountEnabled: toBoolean(payload.discountEnabled) ?? false,
+    discountType: payload.discountType ?? null,
+    discountValue: toNumber(payload.discountValue) ?? null,
+    discountStartsAt: toDate(payload.discountStartsAt) ?? null,
+    discountEndsAt: toDate(payload.discountEndsAt) ?? null,
+  };
+  const activeVariantPrices = variants
+    .filter((v) => toBoolean(v.isActive) ?? true)
+    .map((v) => v.price);
+  assertValidDiscount(
+    discount,
+    activeVariantPrices.length
+      ? activeVariantPrices
+      : [toNumber(payload.regularPrice) as number],
+  );
+
   const variantSkus = await generateVariantSkus(slug, variants.length);
 
   const imageUrls = await uploadImages(files);
 
-  return prisma.product.create({
+  const created = await prisma.product.create({
     data: {
+      ...discount,
       name: payload.name,
       slug,
       description: payload.description,
       categoryId: payload.categoryId,
       sku: payload.sku,
       regularPrice: toNumber(payload.regularPrice) as number,
-      salePrice: toNumber(payload.salePrice),
       costPrice: toNumber(payload.costPrice),
       stockQuantity: toNumber(payload.stockQuantity) ?? 0,
       tags,
@@ -298,11 +458,58 @@ const CreateProduct = async (
     },
     include: productIncludes,
   });
+
+  return withPricing(created);
 };
 
-const GetAllProducts = async (filters: ProductFilters, options: PaginationOptions) => {
-  const { page, limit, skip, sort, order } = calculatePagination(options);
-  const where = buildWhere(filters);
+const GetAllProducts = async (
+  filters: ProductFilters,
+  options: PaginationOptions,
+  isAdmin = false,
+) => {
+  const pagination = calculatePagination(options);
+  const { page, sort, order } = pagination;
+  const limit = isAdmin ? pagination.limit : Math.min(pagination.limit, PUBLIC_PAGE_LIMIT);
+  const skip = (page - 1) * limit;
+  // Drafts and inactive products exist only for administrators.
+  const visible = isAdmin ? filters : { ...filters, status: ProductStatus.ACTIVE };
+  if (
+    visible.status &&
+    !Object.values(ProductStatus).includes(visible.status as ProductStatus)
+  ) {
+    throw new AppError(httpStatus.BAD_REQUEST, 'Unknown product status');
+  }
+  const where = buildWhere(visible);
+  const meta = (total: number) => ({
+    page,
+    limit,
+    total,
+    totalPage: Math.ceil(total / limit) || 1,
+  });
+
+  if (
+    sort === 'price' ||
+    filters.minPrice ||
+    filters.maxPrice ||
+    filters.stockStatus
+  ) {
+    const ids = await findByPriceOrStock(where, filters, sort, order);
+    const pageIds = ids.slice(skip, skip + limit);
+    const rows = await prisma.product.findMany({
+      where: { id: { in: pageIds } },
+      include: productIncludes,
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    return {
+      meta: meta(ids.length),
+      data: pageIds.flatMap((id) => {
+        const row = byId.get(id);
+        return row ? [present(row, isAdmin)] : [];
+      }),
+    };
+  }
+
   const orderBy: Prisma.ProductOrderByWithRelationInput | Prisma.ProductOrderByWithRelationInput[] =
     sort === 'featured'
       ? [{ isFeatured: 'desc' }, { createdAt: 'desc' }]
@@ -320,27 +527,31 @@ const GetAllProducts = async (filters: ProductFilters, options: PaginationOption
   ]);
 
   return {
-    meta: { page, limit, total, totalPage: Math.ceil(total / limit) || 1 },
-    data: products,
+    meta: meta(total),
+    data: products.map((product) => present(product, isAdmin)),
   };
 };
 
 const GetPriceRange = async () => {
-  const result = await prisma.product.aggregate({
+  const now = new Date();
+  const rows = await prisma.product.findMany({
     where: { status: ProductStatus.ACTIVE },
-    _min: { regularPrice: true },
-    _max: { regularPrice: true },
+    select: priceFields,
   });
+  const prices = rows.map((row) => summarizeProduct(row, now).pricing.finalPrice);
 
   return {
-    min: result._min.regularPrice ? Number(result._min.regularPrice) : 0,
-    max: result._max.regularPrice ? Number(result._max.regularPrice) : 0,
+    min: prices.length ? Math.min(...prices) : 0,
+    max: prices.length ? Math.max(...prices) : 0,
   };
 };
 
-const GetSingleProduct = async (idOrSlug: string) => {
+const GetSingleProduct = async (idOrSlug: string, isAdmin = false) => {
   const product = await prisma.product.findFirst({
-    where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
+    where: {
+      OR: [{ id: idOrSlug }, { slug: idOrSlug }],
+      ...(isAdmin ? {} : { status: ProductStatus.ACTIVE }),
+    },
     include: productIncludes,
   });
 
@@ -348,7 +559,7 @@ const GetSingleProduct = async (idOrSlug: string) => {
     throw new AppError(httpStatus.NOT_FOUND, 'No product found with this id or slug');
   }
 
-  return product;
+  return present(product, isAdmin);
 };
 
 const UpdateProduct = async (
@@ -358,7 +569,7 @@ const UpdateProduct = async (
 ) => {
   const existingProduct = await prisma.product.findUnique({
     where: { id },
-    include: { images: true },
+    include: { images: true, variants: true },
   });
 
   if (!existingProduct) {
@@ -390,6 +601,10 @@ const UpdateProduct = async (
   const variants = parseVariants(payload.variants);
   if (variants) {
     await assertSizesAndColorsExist(variants);
+    const own = new Set(existingProduct.variants.map((v) => v.id));
+    if (variants.some((v) => v.id && !own.has(v.id))) {
+      throw new AppError(httpStatus.BAD_REQUEST, 'A variant does not belong to this product');
+    }
   }
   const newVariantCount = variants?.filter((v) => !v.id).length ?? 0;
   const newVariantSkus = newVariantCount
@@ -397,6 +612,37 @@ const UpdateProduct = async (
     : [];
   const removeImageIds = parseIdArray(payload.removeImageIds) ?? [];
   const removeVariantIds = parseIdArray(payload.removeVariantIds) ?? [];
+
+  const pick = <V>(next: V | undefined, current: V): V => (next === undefined ? current : next);
+  const discount: DiscountState = {
+    discountEnabled: pick(toBoolean(payload.discountEnabled), existingProduct.discountEnabled),
+    discountType: pick(payload.discountType, existingProduct.discountType),
+    discountValue: pick(
+      toNumber(payload.discountValue),
+      existingProduct.discountValue === null ? null : Number(existingProduct.discountValue),
+    ),
+    discountStartsAt: pick(toDate(payload.discountStartsAt), existingProduct.discountStartsAt),
+    discountEndsAt: pick(toDate(payload.discountEndsAt), existingProduct.discountEndsAt),
+  };
+  // Active variant prices as they will be after this update.
+  const nextVariantPrices = [
+    ...existingProduct.variants
+      .filter(
+        (v) =>
+          v.isActive &&
+          !removeVariantIds.includes(v.id) &&
+          !variants?.some((next) => next.id === v.id),
+      )
+      .map((v) => Number(v.price)),
+    ...(variants ?? []).filter((v) => toBoolean(v.isActive) ?? true).map((v) => v.price),
+  ];
+  assertValidDiscount(
+    discount,
+    nextVariantPrices.length
+      ? nextVariantPrices
+      : [toNumber(payload.regularPrice) ?? Number(existingProduct.regularPrice)],
+  );
+
   const newImageUrls = await uploadImages(files);
 
   const maxSortOrder = existingProduct.images.reduce(
@@ -404,7 +650,7 @@ const UpdateProduct = async (
     -1,
   );
 
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     if (removeImageIds.length) {
       await tx.productImage.deleteMany({ where: { id: { in: removeImageIds }, productId: id } });
     }
@@ -432,7 +678,9 @@ const UpdateProduct = async (
               sizeId: variant.sizeId,
               colorId: variant.colorId,
               price: variant.price,
-              stock: variant.stock ?? 0,
+              // Omitted means "leave as is", so saving an edit never undoes
+              // sales made while the form was open.
+              stock: variant.stock,
               isActive: toBoolean(variant.isActive) ?? true,
             },
           });
@@ -455,13 +703,13 @@ const UpdateProduct = async (
     return tx.product.update({
       where: { id },
       data: {
+        ...discount,
         name: payload.name,
         slug,
         description: payload.description,
         categoryId: payload.categoryId,
         sku: payload.sku,
         regularPrice: toNumber(payload.regularPrice),
-        salePrice: toNumber(payload.salePrice),
         costPrice: toNumber(payload.costPrice),
         stockQuantity: toNumber(payload.stockQuantity),
         tags,
@@ -473,6 +721,8 @@ const UpdateProduct = async (
       include: productIncludes,
     });
   }, { timeout: 20000, maxWait: 10000 });
+
+  return withPricing(updated);
 };
 
 const DeleteProduct = async (id: string) => {

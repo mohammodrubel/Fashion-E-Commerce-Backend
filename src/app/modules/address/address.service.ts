@@ -29,6 +29,17 @@ const buildWhere = (filters: AddressFilters): Prisma.AddressWhereInput => {
   return andConditions.length ? { AND: andConditions } : {};
 };
 
+// Listed explicitly: an address can never change owner or write to relations.
+const editableFields = (payload: UpdateAddressPayload) => ({
+  fullName: payload.fullName,
+  phone: payload.phone,
+  addressLine: payload.addressLine,
+  city: payload.city,
+  district: payload.district,
+  postalCode: payload.postalCode,
+  isDefault: payload.isDefault,
+});
+
 const unsetOtherDefaults = async (userId: string, exceptId?: string) => {
   await prisma.address.updateMany({
     where: { userId, isDefault: true, ...(exceptId ? { id: { not: exceptId } } : {}) },
@@ -107,7 +118,7 @@ const UpdateAddress = async (id: string, payload: UpdateAddressPayload) => {
 
   const address = await prisma.address.update({
     where: { id },
-    data: payload,
+    data: editableFields(payload),
     include: { user: { select: userSelect } },
   });
 
@@ -157,7 +168,7 @@ const UpdateMyAddress = async (
 ) => {
   await assertOwnAddress(userId, id);
 
-  const address = await prisma.address.update({ where: { id }, data: payload });
+  const address = await prisma.address.update({ where: { id }, data: editableFields(payload) });
 
   if (payload.isDefault) {
     await unsetOtherDefaults(userId, id);

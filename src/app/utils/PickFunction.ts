@@ -4,7 +4,12 @@ const pick = <T extends Record<string, unknown>, K extends keyof T>(
   ): Partial<T> => {
     const result: Partial<T> = {};
     for (const key of keys) {
-      if (object && Object.prototype.hasOwnProperty.call(object, key)) {
+      // Used on query strings: repeated parameters (arrays) are ignored.
+      if (
+        object &&
+        Object.prototype.hasOwnProperty.call(object, key) &&
+        typeof object[key] === 'string'
+      ) {
         result[key] = object[key];
       }
     }

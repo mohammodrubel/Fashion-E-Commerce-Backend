@@ -7,6 +7,11 @@ import { CategoryRoutes } from '../modules/category/category.routes';
 import { ProductRoutes } from '../modules/product/product.routes';
 import { AddressRoutes } from '../modules/address/address.routes';
 import { BannerRoutes } from '../modules/banner/banner.routes';
+import { CouponRoutes } from '../modules/coupon/coupon.routes';
+import { ShippingRoutes } from '../modules/shipping/shipping.routes';
+import { CheckoutRoutes } from '../modules/checkout/checkout.routes';
+import { OrderRoutes } from '../modules/order/order.routes';
+import { PaymentRoutes } from '../modules/payment/payment.routes';
 
 const router = express.Router();
 
@@ -47,6 +52,26 @@ const routes: Route[] = [
   {
     path: '/banner',
     route: BannerRoutes,
+  },
+  {
+    path: '/coupon',
+    route: CouponRoutes,
+  },
+  {
+    path: '/shipping',
+    route: ShippingRoutes,
+  },
+  {
+    path: '/checkout',
+    route: CheckoutRoutes,
+  },
+  {
+    path: '/order',
+    route: OrderRoutes,
+  },
+  {
+    path: '/payment',
+    route: PaymentRoutes,
   },
 ];
 

@@ -4,9 +4,19 @@ import { Role } from '@prisma/client';
 
 const ADMIN_NAME = process.env.SEED_ADMIN_NAME || 'Admin';
 const ADMIN_EMAIL = process.env.SEED_ADMIN_EMAIL || 'admin@fashion.com';
-const ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || 'Admin@123456';
+// No default: a password published in the source code protects nothing.
+const ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD ?? '';
 
 const seedAdmin = async () => {
+  if (ADMIN_PASSWORD.length < 12) {
+    const existing = await prisma.user.findUnique({ where: { email: ADMIN_EMAIL } });
+    if (existing) {
+      console.log(`Admin already exists: ${ADMIN_EMAIL}`);
+      return;
+    }
+    throw new Error('Set SEED_ADMIN_PASSWORD (12 characters or more) to create the admin');
+  }
+
   const saltRounds = Number(process.env.BCRYPT_SALT_ROUNDS) || 10;
   const passwordHash = await bcrypt.hash(ADMIN_PASSWORD, saltRounds);
 
