@@ -14,6 +14,13 @@ const numberFromFormData = (message: string) =>
     return Number.isNaN(parsed) ? val : parsed;
   }, z.number({ invalid_type_error: message }).optional());
 
+// An empty string clears the date.
+const dateFromFormData = (message: string) =>
+  z
+    .string()
+    .refine((val) => val === '' || !Number.isNaN(Date.parse(val)), message)
+    .optional();
+
 const CreateProductSchema = z.object({
   body: z.object({
     name: z
@@ -43,10 +50,14 @@ const CreateProductSchema = z.object({
     regularPrice: numberFromFormData('Regular price must be a number')
       .refine((val) => val !== undefined, 'Regular price is required')
       .refine((val) => (val as number) > 0, 'Regular price must be greater than 0'),
-    salePrice: numberFromFormData('Sale price must be a number').refine(
+    discountEnabled: booleanFromFormData,
+    discountType: z.enum(['PERCENTAGE', 'FIXED']).optional(),
+    discountValue: numberFromFormData('Discount value must be a number').refine(
       (val) => val === undefined || val >= 0,
-      'Sale price cannot be negative',
+      'Discount value cannot be negative',
     ),
+    discountStartsAt: dateFromFormData('Discount start date is invalid'),
+    discountEndsAt: dateFromFormData('Discount end date is invalid'),
     costPrice: numberFromFormData('Cost price must be a number').refine(
       (val) => val === undefined || val >= 0,
       'Cost price cannot be negative',
@@ -102,10 +113,14 @@ const UpdateProductSchema = z.object({
       (val) => val === undefined || val > 0,
       'Regular price must be greater than 0',
     ),
-    salePrice: numberFromFormData('Sale price must be a number').refine(
+    discountEnabled: booleanFromFormData,
+    discountType: z.enum(['PERCENTAGE', 'FIXED']).optional(),
+    discountValue: numberFromFormData('Discount value must be a number').refine(
       (val) => val === undefined || val >= 0,
-      'Sale price cannot be negative',
+      'Discount value cannot be negative',
     ),
+    discountStartsAt: dateFromFormData('Discount start date is invalid'),
+    discountEndsAt: dateFromFormData('Discount end date is invalid'),
     costPrice: numberFromFormData('Cost price must be a number').refine(
       (val) => val === undefined || val >= 0,
       'Cost price cannot be negative',

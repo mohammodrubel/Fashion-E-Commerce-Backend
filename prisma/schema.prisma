@@ -27,6 +27,40 @@ enum OrderStatus {
   RETURNED
 }
 
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+}
+
+enum PaymentMethod {
+  COD
+  EPS
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  CANCELLED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentTransactionStatus {
+  INITIATED
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+  EXPIRED
+}
+
+enum RedemptionStatus {
+  RESERVED
+  REDEEMED
+  RELEASED
+}
+
 enum StockMovementType {
   RESTOCK
   SALE
@@ -52,6 +86,7 @@ model User {
   addresses    Address[]
   orders       Order[]
   stockMovements StockMovement[]
+  couponRedemptions CouponRedemption[]
 
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -124,6 +159,17 @@ model Product {
   status           ProductStatus @default(DRAFT)
   categoryId       String
 
+  // Product-level discount, applied by the server to the unit base price
+  // (variant price, or regularPrice for products without variants).
+  // salePrice is legacy: migrated into these fields and no longer read.
+  discountEnabled  Boolean       @default(false)
+  discountType     DiscountType?
+  discountValue    Decimal?      @db.Decimal(12, 2)
+  discountStartsAt DateTime?
+  discountEndsAt   DateTime?
+
+  orderItems  OrderItem[]
+
   category    Category      @relation(fields: [categoryId], references: [id])
   images      ProductImage[]
   variants    ProductVariant[]
@@ -188,66 +234,260 @@ model ProductVariant {
 }
 
 model Order {
-  id              String      @id @default(cuid())
-  orderNumber     String      @unique
-  userId          String
-  status          OrderStatus @default(PENDING)
+  id            String        @id @default(cuid())
+  orderNumber   String        @unique
+  userId        String
+  status        OrderStatus   @default(PENDING)
+  paymentMethod PaymentMethod @default(COD)
+  paymentStatus PaymentStatus @default(PENDING)
 
-  subtotal        Decimal     @db.Decimal(12, 2)
-  shippingCost    Decimal     @default(0) @db.Decimal(12, 2)
-  discount        Decimal     @default(0) @db.Decimal(12, 2)
-  total           Decimal     @db.Decimal(12, 2)
-  currency        String      @default("BDT")
+  // total = subtotal - couponDiscount + shippingCost - shippingDiscount
+  originalSubtotal Decimal @default(0) @db.Decimal(12, 2)
+  productDiscount  Decimal @default(0) @db.Decimal(12, 2)
+  subtotal         Decimal @db.Decimal(12, 2)
+  couponDiscount   Decimal @default(0) @db.Decimal(12, 2)
+  shippingCost     Decimal @default(0) @db.Decimal(12, 2)
+  shippingDiscount Decimal @default(0) @db.Decimal(12, 2)
+  // productDiscount + couponDiscount + shippingDiscount
+  discount         Decimal @default(0) @db.Decimal(12, 2)
+  total            Decimal @db.Decimal(12, 2)
+  refundedAmount   Decimal @default(0) @db.Decimal(12, 2)
+  currency         String  @default("BDT")
 
-  shippingName    String
-  shippingPhone   String
-  shippingAddress String
-  shippingCity    String
+  couponId    String?
+  couponCode  String?
+  couponTitle String?
 
-  user            User        @relation(fields: [userId], references: [id])
-  items           OrderItem[]
+  customerName  String  @default("")
+  customerEmail String  @default("")
+  customerPhone String?
 
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  shippingMethodName String?
+  shippingName       String
+  shippingPhone      String
+  shippingAddress    String
+  shippingCity       String
+  shippingDistrict   String?
+  shippingPostalCode String?
+  customerNote       String?
 
+  // Duplicate-order protection: one order per (customer, key).
+  idempotencyKey String?
+  requestHash    String?
+
+  // True while this order holds stock; flipped to false exactly once on release.
+  stockHeld    Boolean   @default(false)
+  // Unpaid online orders are cancelled after this time.
+  expiresAt    DateTime?
+  paidAt       DateTime?
+  cancelledAt  DateTime?
+  cancelReason String?
+  cancelledBy  String?
+  // Set when money was taken for an order that cannot be fulfilled as is.
+  needsAttention String?
+
+  user          User                 @relation(fields: [userId], references: [id])
+  coupon        Coupon?              @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  items         OrderItem[]
+  transactions  PaymentTransaction[]
+  redemption    CouponRedemption?
+  history       OrderStatusHistory[]
+  refunds       Refund[]
+  notifications EmailNotification[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, idempotencyKey])
   @@index([userId, createdAt])
   @@index([status, createdAt])
+  @@index([paymentStatus, createdAt])
+  @@index([expiresAt])
 }
 
 model OrderItem {
-  id          String         @id @default(cuid())
-  orderId     String
-  variantId   String
+  id        String  @id @default(cuid())
+  orderId   String
+  productId String?
+  variantId String?
 
+  // Snapshot taken at order time; stays valid if the product is edited or deleted.
   productName String
-  sizeName    String
-  colorName   String
-  sku         String
-  unitPrice   Decimal        @db.Decimal(12, 2)
-  quantity    Int
-  total       Decimal        @db.Decimal(12, 2)
+  image       String?
+  sizeName    String  @default("")
+  colorName   String  @default("")
+  sku         String  @default("")
 
-  order       Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
-  variant     ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  originalUnitPrice Decimal @default(0) @db.Decimal(12, 2)
+  productDiscount   Decimal @default(0) @db.Decimal(12, 2) // per unit
+  unitPrice         Decimal @db.Decimal(12, 2)
+  quantity          Int
+  couponDiscount    Decimal @default(0) @db.Decimal(12, 2) // whole line
+  total             Decimal @db.Decimal(12, 2) // unitPrice * quantity
 
-  createdAt   DateTime       @default(now())
+  // Units also taken from Product.stockQuantity, so release restores exactly that.
+  productStockDeducted Int @default(0)
+
+  order   Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  product Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
 
   @@index([orderId])
+  @@index([productId])
   @@index([variantId])
+}
+
+model OrderStatusHistory {
+  id            String        @id @default(cuid())
+  orderId       String
+  status        OrderStatus
+  paymentStatus PaymentStatus
+  note          String?
+  changedById   String?
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+model PaymentTransaction {
+  id                    String                   @id @default(cuid())
+  orderId               String
+  provider              String                   @default("EPS")
+  merchantTransactionId String                   @unique
+  gatewayTransactionId  String?
+  status                PaymentTransactionStatus @default(INITIATED)
+  amount                Decimal                  @db.Decimal(12, 2)
+  currency              String                   @default("BDT")
+  redirectUrl           String?
+  financialEntity       String?
+  failureReason         String?
+  gatewayResponse       Json?
+  verifiedAt            DateTime?
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([orderId, createdAt])
+  @@index([status, createdAt])
+}
+
+// Manual record of money returned. EPS publishes no refund API.
+model Refund {
+  id          String  @id @default(cuid())
+  orderId     String
+  amount      Decimal @db.Decimal(12, 2)
+  reason      String?
+  reference   String?
+  createdById String?
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+}
+
+// One row per (order, event) so repeated callbacks never send an email twice.
+model EmailNotification {
+  id      String    @id @default(cuid())
+  orderId String
+  event   String
+  sentAt  DateTime?
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([orderId, event])
+}
+
+model Coupon {
+  id                    String       @id @default(cuid())
+  code                  String       @unique // stored upper-case
+  title                 String
+  description           String?
+  discountType          DiscountType
+  discountValue         Decimal      @db.Decimal(12, 2)
+  minPurchaseAmount     Decimal      @default(0) @db.Decimal(12, 2)
+  maxDiscountAmount     Decimal?     @db.Decimal(12, 2)
+  startsAt              DateTime
+  expiresAt             DateTime
+  totalUsageLimit       Int?
+  perCustomerLimit      Int?
+  applicableProductIds  String[]     @default([])
+  applicableCategoryIds String[]     @default([])
+  excludedProductIds    String[]     @default([])
+  excludedCategoryIds   String[]     @default([])
+  freeShipping          Boolean      @default(false)
+  isActive              Boolean      @default(true)
+  // Used coupons are archived instead of removed so order history stays intact.
+  deletedAt             DateTime?
+
+  orders      Order[]
+  redemptions CouponRedemption[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive, startsAt, expiresAt])
+}
+
+model CouponRedemption {
+  id             String           @id @default(cuid())
+  couponId       String
+  userId         String
+  orderId        String           @unique
+  discountAmount Decimal          @db.Decimal(12, 2) // coupon + shipping discount
+  status         RedemptionStatus @default(RESERVED)
+  redeemedAt     DateTime?
+
+  coupon Coupon @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([couponId, status])
+  @@index([couponId, userId, status])
+}
+
+model ShippingMethod {
+  id            String  @id @default(cuid())
+  name          String
+  zone          String
+  price         Decimal @db.Decimal(12, 2)
+  estimatedDays String?
+  isActive      Boolean @default(true)
+  sortOrder     Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model StockMovement {
   id        String            @id @default(cuid())
-  variantId String
+  variantId String?
+  productId String?
+  orderId   String?
   userId    String?
   type      StockMovementType
   quantity  Int
   note      String?
 
-  variant   ProductVariant    @relation(fields: [variantId], references: [id])
-  user      User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  user    User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  createdAt DateTime          @default(now())
+  createdAt DateTime @default(now())
 
   @@index([variantId, createdAt])
+  @@index([orderId])
 }

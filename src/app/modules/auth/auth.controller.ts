@@ -32,6 +32,9 @@ const Register = catchAsync(async (req, res) => {
   const { access_token, refresh_token } = result;
 
   res.cookie('REFRESH_TOKEN', refresh_token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'strict',
     expires: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
   });
 

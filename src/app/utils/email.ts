@@ -9,12 +9,21 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+// Single place all outgoing mail passes through.
+export const mailer = {
+  send: async (message: { to: string; subject: string; html: string }): Promise<void> => {
+    await transporter.sendMail({
+      from: `"LumaStyle" <${config.email_user}>`,
+      ...message,
+    });
+  },
+};
+
 export const sendPasswordResetEmail = async (
   to: string,
   resetUrl: string,
 ): Promise<void> => {
-  await transporter.sendMail({
-    from: `"LumaStyle" <${config.email_user}>`,
+  await mailer.send({
     to,
     subject: 'Reset your password',
     html: `

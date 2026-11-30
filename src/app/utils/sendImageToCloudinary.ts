@@ -2,6 +2,8 @@ import { v2 as cloudinary } from 'cloudinary';
 import multer from 'multer';
 import fs from 'fs'
 import config from '../config';
+import httpStatus from 'http-status';
+import AppError from '../errors/AppError';
 
 
 cloudinary.config({
@@ -52,4 +54,13 @@ const storage = multer.diskStorage({
     }
 })
 
-export const upload = multer({ storage: storage })
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']
+
+export const upload = multer({
+    storage: storage,
+    limits: { fileSize: 10 * 1024 * 1024, files: 12 },
+    fileFilter: function (req, file, cb) {
+        if (IMAGE_TYPES.includes(file.mimetype)) return cb(null, true)
+        cb(new AppError(httpStatus.BAD_REQUEST, 'Only JPG, PNG, WebP, GIF or AVIF images are allowed'))
+    }
+})

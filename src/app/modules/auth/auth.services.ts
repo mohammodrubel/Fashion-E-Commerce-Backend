@@ -9,30 +9,35 @@ import { JwtPayload } from 'jsonwebtoken';
 import { ILogin, IRegister, IResetPassword, IGoogleLogin } from './auth.interface';
 import { sendPasswordResetEmail } from '../../utils/email';
 
+// Compared against when there is no account, to keep response times alike.
+const UNKNOWN_USER_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+
+const hashResetToken = (token: string) =>
+  crypto.createHash('sha256').update(token).digest('hex');
+
+const assertActive = (user: { isActive: boolean }) => {
+  if (!user.isActive) {
+    throw new AppError(httpStatus.FORBIDDEN, 'This account has been deactivated');
+  }
+};
+
 const Login = async (payload: ILogin) => {
   const user = await prisma.user.findFirst({
     where: { email: payload.email },
   });
 
-  if (!user) {
-    throw new AppError(httpStatus.NOT_FOUND, 'No user found with this email');
-  }
-
-  if (!user.passwordHash) {
-    throw new AppError(
-      httpStatus.UNAUTHORIZED,
-      'This account has no password set. Sign in with Google or use "Forgot password".',
-    );
-  }
-
+  // One answer for unknown address, missing password and wrong password, so
+  // the endpoint cannot be used to discover who has an account.
   const isPasswordMatched = await bcrypt.compare(
     payload.password,
-    user.passwordHash,
+    user?.passwordHash ?? UNKNOWN_USER_HASH,
   );
 
-  if (!isPasswordMatched) {
+  if (!user || !user.passwordHash || !isPasswordMatched) {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid email or password');
   }
+
+  assertActive(user);
 
   const jwtPayload = {
     id: user.id,
@@ -75,7 +80,8 @@ const Register = async (payload: IRegister) => {
       name: payload.name,
       email: payload.email,
       passwordHash: hashedPassword,
-      role: payload.role,
+      // Never taken from the request: public sign-up only creates customers.
+      role: 'USER',
     },
   });
 
@@ -129,7 +135,8 @@ const ChangePassword = async (
   );
 
   if (!isPasswordMatched) {
-    throw new AppError(httpStatus.UNAUTHORIZED, 'Invalid password');
+    // Not 401: the session is fine, only the typed password is wrong.
+    throw new AppError(httpStatus.BAD_REQUEST, 'Current password is incorrect');
   }
 
   const hashedPassword = await bcrypt.hash(
@@ -185,19 +192,25 @@ const ForgotPassword = async (email: string) => {
   await prisma.user.update({
     where: { id: user.id },
     data: {
-      resetPasswordToken: token,
+      // Only the hash is stored: a database leak does not expose usable links.
+      resetPasswordToken: hashResetToken(token),
       resetPasswordTokenExpiry: expiry,
     },
   });
 
   const resetUrl = `${config.frontend_url}/reset-password?token=${token}`;
-  await sendPasswordResetEmail(email, resetUrl);
+  // A mail failure must not answer differently from an unknown address.
+  try {
+    await sendPasswordResetEmail(email, resetUrl);
+  } catch (error) {
+    console.error('Password reset email failed:', error instanceof Error ? error.message : error);
+  }
 };
 
 const ResetPassword = async (payload: IResetPassword) => {
   const user = await prisma.user.findFirst({
     where: {
-      resetPasswordToken: payload.token,
+      resetPasswordToken: hashResetToken(payload.token),
       resetPasswordTokenExpiry: { gt: new Date() },
     },
   });
@@ -222,7 +235,20 @@ const ResetPassword = async (payload: IResetPassword) => {
 };
 
 const GoogleLogin = async (payload: IGoogleLogin) => {
-  // Verify access_token via Google userinfo endpoint
+  if (!config.google_client_id) {
+    throw new AppError(httpStatus.SERVICE_UNAVAILABLE, 'Google sign-in is not configured');
+  }
+  const invalid = () => new AppError(httpStatus.UNAUTHORIZED, 'Invalid Google token');
+
+  // The token must have been issued to this application. Without this check a
+  // token obtained by any other site would sign its holder in here.
+  const tokenInfo = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(payload.id_token)}`,
+  );
+  if (!tokenInfo.ok) throw invalid();
+  const { aud } = (await tokenInfo.json()) as { aud?: string };
+  if (aud !== config.google_client_id) throw invalid();
+
   const response = await fetch(
     `https://www.googleapis.com/oauth2/v3/userinfo`,
     { headers: { Authorization: `Bearer ${payload.id_token}` } },
@@ -237,10 +263,14 @@ const GoogleLogin = async (payload: IGoogleLogin) => {
     name?: string;
     email?: string;
     picture?: string;
+    email_verified?: boolean | string;
   };
 
   if (!googleUser.email) {
     throw new AppError(httpStatus.UNAUTHORIZED, 'Google account has no email');
+  }
+  if (String(googleUser.email_verified) !== 'true') {
+    throw new AppError(httpStatus.UNAUTHORIZED, 'Google email address is not verified');
   }
 
   let user = await prisma.user.findFirst({
@@ -257,6 +287,8 @@ const GoogleLogin = async (payload: IGoogleLogin) => {
       },
     });
   }
+
+  assertActive(user);
 
   const jwtPayload = {
     id: user.id,

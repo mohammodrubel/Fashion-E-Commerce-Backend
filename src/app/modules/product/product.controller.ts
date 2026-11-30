@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import httpStatus from 'http-status';
+import { Role } from '@prisma/client';
 import catchAsync from '../../utils/catchAsync';
 import sendResponse from '../../utils/sendResponse';
 import pick from '../../utils/PickFunction';
@@ -20,7 +21,11 @@ const CreateProduct = catchAsync(async (req: Request, res: Response) => {
 const GetAllProducts = catchAsync(async (req: Request, res: Response) => {
   const filters = pick(req.query, PRODUCT_FILTERABLE_FIELDS);
   const options = pick(req.query, PRODUCT_PAGINATION_FIELDS);
-  const result = await ProductService.GetAllProducts(filters, options);
+  const result = await ProductService.GetAllProducts(
+    filters,
+    options,
+    req.user?.role === Role.ADMIN,
+  );
   sendResponse(res, {
     success: true,
     statusCode: httpStatus.OK,
@@ -42,7 +47,7 @@ const GetPriceRange = catchAsync(async (_req: Request, res: Response) => {
 
 const GetSingleProduct = catchAsync(async (req: Request, res: Response) => {
   const id = req.params?.id;
-  const result = await ProductService.GetSingleProduct(id);
+  const result = await ProductService.GetSingleProduct(id, req.user?.role === Role.ADMIN);
   sendResponse(res, {
     success: true,
     statusCode: httpStatus.OK,

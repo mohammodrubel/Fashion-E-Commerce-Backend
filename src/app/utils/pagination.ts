@@ -14,8 +14,8 @@ export interface PaginationOptions {
   }
   
   const calculatePagination = (options: PaginationOptions): PaginationResult => {
-    const page = Number(options.page) || 1;
-    const limit = Number(options.limit) || 10;
+    const page = Math.max(Math.floor(Number(options.page)) || 1, 1);
+    const limit = Math.min(Math.max(Math.floor(Number(options.limit)) || 10, 1), 1000);
     const skip = (page - 1) * limit;
     const sort = options.sort || 'created_at';
     const order = options.order || 'desc';

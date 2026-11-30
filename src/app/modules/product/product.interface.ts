@@ -1,4 +1,4 @@
-import { ProductStatus } from '@prisma/client';
+import { DiscountType, ProductStatus } from '@prisma/client';
 
 export type VariantInput = {
   id?: string;
@@ -17,7 +17,11 @@ export type CreateProductPayload = {
   categoryId: string;
   sku?: string;
   regularPrice: number;
-  salePrice?: number;
+  discountEnabled?: boolean | string;
+  discountType?: DiscountType;
+  discountValue?: number | string;
+  discountStartsAt?: string;
+  discountEndsAt?: string;
   costPrice?: number;
   stockQuantity?: number;
   tags?: string;
